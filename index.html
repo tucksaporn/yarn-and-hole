@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>yarn and hole</title>
+<style>
+  /* same type and link style as the teapot game */
+  @font-face { font-family: "WA Grotesk"; src: local("NHaasGroteskDSPro-55Rg"), local("Neue Haas Grotesk Display Pro 55 Roman"); }
+  html,body{margin:0;height:100%;overflow:hidden;background:#fff;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  canvas{display:block;width:100vw;height:100vh;touch-action:none}
+  #ctrls{position:fixed;left:50%;transform:translateX(-50%);display:flex;gap:26px;white-space:nowrap}
+  .lnk{font-family:"WA Grotesk","Neue Haas Grotesk Display Pro","Helvetica Neue",Helvetica,Arial,sans-serif;font-weight:400;font-size:13px;color:#555;
+       text-decoration:underline;text-underline-offset:3px;text-decoration-thickness:1px;background:none;border:0;padding:4px 2px;border-radius:0;cursor:pointer}
+  .lnk:hover{color:#111;background:none}
+  .lnk[hidden]{display:none}
+  #toast{position:fixed;left:50%;transform:translateX(-50%);font-family:"WA Grotesk","Neue Haas Grotesk Display Pro","Helvetica Neue",Helvetica,Arial,sans-serif;
+         font-size:13px;color:#999;white-space:nowrap;opacity:0;transition:opacity .3s;pointer-events:none}
+  #toast.on{opacity:1}
+  body.drag canvas{outline:1px dashed #999;outline-offset:-12px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ctrls">
+  <button class="lnk" id="undo" type="button">Undo</button>
+  <button class="lnk" id="reset" type="button">Reset</button>
+  <button class="lnk" id="upload" type="button">Upload card</button>
+  <button class="lnk" id="edit" type="button" hidden>Edit holes</button>
+  <button class="lnk" id="original" type="button" hidden>Original card</button>
+</div>
+<div id="toast"></div>
+<input type="file" id="file" accept="image/*" hidden>
+<script>
+(() => {
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const TAU = Math.PI * 2;
+
+// ---- the card, taken from flower_yarn.svg (SVG units scaled so the card is 1700 wide) ----
+const SV = { x: 771.28, y: 356.28, w: 360.87, h: 427.75 }, F = 1700 / SV.w;
+const sx = x => (x - SV.x) * F, sy = y => (y - SV.y) * F;
+const CW = 1700; let CH = SV.h * F;
+const PAIRS_SVG = {
+  r: 13.42,
+  holes: [[802.99,836.75,447.63],[875.18,908.94,404.99],[964.07,997.83,434.93],[1053.69,1087.45,428.96],[1041.62,1075.38,494.29],[1071.93,1105.69,555.38],
+          [1028.58,1062.34,605.51],[950.4,984.16,582.37],[871.78,905.54,598.79],[806.79,840.55,561.35],[842.12,875.88,504.45]],
+  labels: [[817.97,422.26],[888.7,380.27],[977.6,406.49],[1067.21,401.32],[1053.69,469.32],[1085.34,528.64],[1040.27,580.0],[962.08,556.12],[883.65,568.79],[820.21,534.74],[857.1,475.34]]
+};
+// the red yarn from yarn_and_hole.svg (10 units thick on the same 1920 artboard): a straight run beside the card, knot first
+// thickness: nearly fills a hole (three quarters of its width); the run sits 40 units under the card as in the drawing
+const YARN_SPEC = { a0: 30.71 / 324.56, a1: 273.65 / 324.56, w: 2 * 13.42 * 0.75 };   // run position as a share of the card width
+YARN_SPEC.gap = 40 / YARN_SPEC.w;
+// knot = four loops of yarn (centres in yarn widths: along the outward direction, across it)
+const KNOT_RINGS = [[1.878, -0.973], [0.257, -0.88], [0.734, 0.573], [2.498, 0.695]], RING_R = 0.572;
+const LAYOUTS = { pairs: {} };
+let cardTex = null, cardBg = '#c2c6e2', editMode = false;
+let layoutKey = 'pairs', R = 36, HOLES = [], PAIRS = [], cardPath = new Path2D();
+let YARN = { x0: 0, y0: 0, x1: 0, y1: 0 }, TWd = CW, THd = CH;   // where the yarn starts, and the content box
+let ROW_R = 60, ROWS = 1;   // the yarn is folded in rows when it is longer than the first straight line
+
+// ---- yarn physics ----
+const NMAX = 600, ITER = 30;
+let N = 67, SEG = 19, W = 52;   // red cord: nearly fills a hole
+let SIDE = false;      // tall card: yarn lies beside it instead of below
+const GAP = 26;        // card height above the table (for the cast shadow)
+const PAR = 0.02;      // perspective: how much of each hole's inner wall shows
+const KNOT_MIN = 0.3;  // knot (much wider than a hole) jams right over the first hole
+const COL = { dark: '#a8322b', base: '#e24b42' };
+
+const light = { x: -180, y: -300, z: 1500 };
+const LD = { x: 0, y: 0 };
+
+let dpr = 1, scale = 1, offX = 0, offY = 0, vw = 0, vh = 0, B = {};
+const px = new Float32Array(NMAX), py = new Float32Array(NMAX), ox = new Float32Array(NMAX), oy = new Float32Array(NMAX);
+let anchors = [];               // {hole, s}  s = fractional particle index where the yarn passes through
+const mouse = { x: 0, y: 0, active: false };
+const target = { x: 0, y: 0 };
+let pendingAge = 0, warm = false, hover = -1, pending = -1, shift = false, pulses = [], knotWarned = false;
+
+// seeded random
+let seed = 11;
+const rand = () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+
+// fuzz hairs attached to particles
+const hairs = [];
+for (let i = 0; i < NMAX; i++) {
+  const n = rand() < 0.6 ? (rand() < 0.35 ? 2 : 1) : 0, a = [];
+  for (let k = 0; k < n; k++) a.push({ side: rand() < 0.5 ? -1 : 1, a: (rand() - 0.5) * 1.4, l: (3 + rand() * 8) * 1.8, c: (rand() - 0.5) * 16 });
+  hairs.push(a);
+}
+const FRAY = [{ a: 0.38, l: 0.62 }, { a: -0.28, l: 0.72 }, { a: 0.05, l: 0.55 }, { a: -0.6, l: 0.48 }, { a: 0.7, l: 0.42 }];
+
+function setLayout(key) {
+  if (!LAYOUTS[key]) key = 'pairs';
+  layoutKey = key; const L = LAYOUTS[key];
+  HOLES = []; PAIRS = []; cardTex = null; cardBg = '#c2c6e2';
+  if (key === 'custom') {
+    CH = L.h;
+    const rs = L.holes.map(h => h[2]).sort((a, b) => a - b);
+    R = rs.length ? rs[rs.length >> 1] : 40;
+    W = Math.max(22, Math.min(150, R * 1.45));
+    L.holes.forEach((h, i) => HOLES.push({ x: h[0], y: h[1], r: h[2], pair: i }));
+    cardTex = L.img; cardBg = L.bg || cardBg;
+  } else {
+    CH = SV.h * F; R = PAIRS_SVG.r * F; W = YARN_SPEC.w * F;
+    PAIRS_SVG.holes.forEach((p, i) => {
+      HOLES.push({ x: sx(p[0]), y: sy(p[2]), r: R, pair: i });
+      HOLES.push({ x: sx(p[1]), y: sy(p[2]), r: R, pair: i });
+      PAIRS.push({ label: String(i + 1).padStart(2, '0'), lx: sx(PAIRS_SVG.labels[i][0]), ly: sy(PAIRS_SVG.labels[i][1]) });
+    });
+  }
+  SIDE = sideFor();
+  // the yarn lies straight beside the card, the same way it does in the drawing
+  // start far enough in that the four-loop knot (about 3.6 yarn widths across) stays inside the card's edge
+  const a1 = YARN_SPEC.a1, gap = YARN_SPEC.gap, a0 = Math.max(YARN_SPEC.a0, 3.7 * W / (SIDE ? CH : CW));
+  if (SIDE) {
+    YARN = { x0: CW + gap * W, y0: a0 * CH, x1: CW + gap * W, y1: a1 * CH };
+    TWd = CW + (gap + 1.9) * W; THd = CH;
+  } else {
+    YARN = { x0: a0 * CW, y0: CH + gap * W, x1: a1 * CW, y1: CH + gap * W };
+    TWd = CW; THd = CH + (gap + 1.9) * W;
+  }
+  // long enough to go through every hole: a path through all the holes in order, plus slack and a hand's reach
+  // exactly long enough: from the knot sitting at the first hole, through every hole in order, plus a little to hold
+  const order = holeOrder(), span = Math.hypot(YARN.x1 - YARN.x0, YARN.y1 - YARN.y0);
+  let need = 0;
+  for (let i = 1; i < order.length; i++) need += Math.hypot(order[i].x - order[i - 1].x, order[i].y - order[i - 1].y);
+  need = need * 1.02 + W * 2;
+  SEG = Math.max(W * 0.37, need / (NMAX - 1));
+  N = Math.min(NMAX, Math.ceil(need / SEG) + 1);
+  ROW_R = W * 1.15; ROWS = Math.max(1, Math.ceil((need + Math.PI * ROW_R) / (span + Math.PI * ROW_R)));
+  if (SIDE) TWd = CW + (gap + 1.9) * W + (ROWS - 1) * 2 * ROW_R;
+  else THd = CH + (gap + 1.9) * W + (ROWS - 1) * 2 * ROW_R;
+  BEND_MIN = SEG * 1.93;
+  cardPath = new Path2D(); cardPath.rect(0, 0, CW, CH);
+  for (const h of HOLES) { cardPath.moveTo(h.x + h.r, h.y); cardPath.arc(h.x, h.y, h.r, 0, TAU); }
+  editBtn.hidden = key !== 'custom'; origBtn.hidden = key !== 'custom'; if (key !== 'custom') setEdit(false);
+  hover = -1; pulses = [];
+  resize();
+  initRope();
+}
+
+// paper grain
+const noise = document.createElement('canvas'); noise.width = noise.height = 160;
+{ const g = noise.getContext('2d'), id = g.createImageData(160, 160);
+  for (let i = 0; i < id.data.length; i += 4) { const v = rand() < 0.5 ? 255 : 0;
+    id.data[i] = id.data[i + 1] = id.data[i + 2] = v; id.data[i + 3] = rand() * 20; }
+  g.putImageData(id, 0, 0); }
+const noisePat = ctx.createPattern(noise, 'repeat');
+
+// ---- layout ----
+function sideFor() { return CH > CW * 1.05 && innerWidth > innerHeight * 0.9; }
+function resize() {
+  if (sideFor() !== SIDE && HOLES.length) { setLayout(layoutKey); return; }   // turned the phone: re-lay the yarn
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  vw = innerWidth; vh = innerHeight;
+  cv.width = Math.round(vw * dpr); cv.height = Math.round(vh * dpr);
+  const portrait = vh > vw * 1.1;
+  // card + the first straight run of yarn sets the size (as before); extra folded yarn hangs below
+  const gapW = YARN_SPEC.gap + 1.9;
+  const baseW = SIDE ? CW + gapW * W : CW, baseH = SIDE ? CH : CH + gapW * W;
+  // a tall card is shown the same size as a wide one, just turned
+  const longW = SIDE ? Math.max(CH, baseW) : baseW;
+  scale = Math.min(vw * (portrait ? 0.82 : 0.62) / longW, vh * (portrait ? 0.6 : 0.68) / baseH);
+  offX = (vw - TWd * scale) / 2;
+  offY = Math.max(16, vh * 0.46 - THd * scale / 2);
+  const bottom = offY + THd * scale;
+  const ctrlTop = Math.min(vh - 48, Math.round(bottom + (portrait ? 56 : 40)));
+  document.getElementById('ctrls').style.top = ctrlTop + 'px';
+  document.getElementById('toast').style.top = Math.min(vh - 24, ctrlTop + 34) + 'px';
+  B = { x0: -offX / scale + 10, y0: -offY / scale + 10, x1: (vw - offX) / scale - 10, y1: (vh - offY) / scale - 10 };
+}
+// lacing order: the printed order on the pairs card (01a, 01b, 02a …); nearest-next on an uploaded card
+function holeOrder() {
+  if (layoutKey !== 'custom') return HOLES.slice();
+  const left = HOLES.slice(), out = []; let x = YARN.x0, y = YARN.y0;
+  while (left.length) {
+    let bi = 0, bd = Infinity;
+    for (let i = 0; i < left.length; i++) { const d = Math.hypot(left[i].x - x, left[i].y - y); if (d < bd) { bd = d; bi = i; } }
+    const h = left.splice(bi, 1)[0]; out.push(h); x = h.x; y = h.y;
+  }
+  return out;
+}
+function holeAt(x, y) { for (let i = 0; i < HOLES.length; i++) if (Math.hypot(x - HOLES[i].x, y - HOLES[i].y) < HOLES[i].r) return i; return -1; }
+
+// ---- rope ----
+function initRope() {
+  anchors = []; pending = -1; knotWarned = false;
+  // lay the yarn as in the drawing: knot at the start, a straight run, and any extra length folded back underneath
+  const pts = [], span = Math.hypot(YARN.x1 - YARN.x0, YARN.y1 - YARN.y0), r = ROW_R, per = span + Math.PI * r;
+  for (let i = 0; i < N; i++) {
+    const d = i * SEG, k = Math.floor(d / per), e = d - k * per, dir = k % 2 ? -1 : 1;
+    let a, b;                                   // a = along the run, b = across (rows stack this way)
+    if (e < span) { a = dir > 0 ? e : span - e; b = k * 2 * r; }
+    else { const t = (e - span) / r; a = (dir > 0 ? span : 0) + dir * Math.sin(t) * r; b = k * 2 * r + r - Math.cos(t) * r; }
+    if (SIDE) pts.push([YARN.x0 + b, YARN.y0 + a]); else pts.push([YARN.x0 + a, YARN.y0 + b]);
+  }
+  for (let i = 0; i < N; i++) { px[i] = ox[i] = pts[i][0]; py[i] = oy[i] = pts[i][1]; }
+  target.x = px[N - 1]; target.y = py[N - 1];
+  mouse.active = false;
+  warm = true; for (let k = 0; k < 90; k++) step(); warm = false;
+}
+
+function pointAt(s) {
+  let i = Math.floor(s), t = s - i; if (i >= N - 1) { i = N - 2; t = 1; }
+  return [px[i] + (px[i + 1] - px[i]) * t, py[i] + (py[i + 1] - py[i]) * t, s * SEG, -1];
+}
+
+function pathLen(a, b) {
+  let [x0, y0] = pointAt(a), L = 0;
+  for (let j = Math.floor(a) + 1; j <= Math.floor(b) && j < N; j++) { L += Math.hypot(px[j] - x0, py[j] - y0); x0 = px[j]; y0 = py[j]; }
+  const [x1, y1] = pointAt(b); return L + Math.hypot(x1 - x0, y1 - y0);
+}
+
+// inverse mass: the knotted tail is heavier than the rest of the yarn
+const invM = new Float32Array(NMAX).fill(1);
+invM[0] = 0.12; invM[1] = 0.5;
+
+const noBend = new Uint8Array(NMAX);
+let BEND_MIN = SEG * 1.93; // a thick cord can't fold sharply
+function bend(i) {
+  const a = invM[i], c = invM[i + 2], sum = a + c;
+  const dx = px[i + 2] - px[i], dy = py[i + 2] - py[i], d = Math.hypot(dx, dy) || 1e-6;
+  if (d >= BEND_MIN) return;
+  const f = (d - BEND_MIN) / d / sum * 0.5;
+  px[i] += dx * f * a; py[i] += dy * f * a; px[i + 2] -= dx * f * c; py[i + 2] -= dy * f * c;
+}
+
+function constrain(i) {
+  const a = invM[i], b = invM[i + 1], sum = a + b;
+  const dx = px[i + 1] - px[i], dy = py[i + 1] - py[i], d = Math.hypot(dx, dy) || 1e-6, f = (d - SEG) / d / sum;
+  px[i] += dx * f * a; py[i] += dy * f * a; px[i + 1] -= dx * f * b; py[i + 1] -= dy * f * b;
+}
+
+function applyAnchor(a) {
+  const h = HOLES[a.hole];
+  let i = Math.floor(a.s), t = a.s - i; if (i >= N - 1) { i = N - 2; t = 1; }
+  const x = px[i] + (px[i + 1] - px[i]) * t, y = py[i] + (py[i + 1] - py[i]) * t;
+  const dx = h.x - x, dy = h.y - y, w = (1 - t) * (1 - t) + t * t, f0 = (1 - t) / w, f1 = t / w;
+  px[i] += dx * f0; py[i] += dy * f0; px[i + 1] += dx * f1; py[i + 1] += dy * f1;
+}
+
+// yarn slides through holes toward whichever side is being pulled
+function slide() {
+  const M = anchors.length; if (!M) return;
+  const exc = new Array(M + 1); exc[0] = 0; // tail is free: no tension
+  for (let k = 1; k < M; k++) {
+    const a = anchors[k - 1].s, b = anchors[k].s;
+    exc[k] = Math.max(0, pathLen(a, b) - (b - a) * SEG - 3);
+  }
+  const sM = anchors[M - 1].s;
+  const Lh = pathLen(sM, N - 1) + Math.hypot(target.x - px[N - 1], target.y - py[N - 1]);
+  exc[M] = Math.max(0, Lh - (N - 1 - sM) * SEG - 3);
+  for (let k = 0; k < M; k++) {
+    let ds = (exc[k] - exc[k + 1]) * 0.7 / SEG;
+    anchors[k].s += Math.max(-2, Math.min(2, ds));
+  }
+  // keep the lacing snug, like tugging each stitch tight: slack between the knot and the holes is drawn through to the needle
+  let t = KNOT_MIN;
+  for (let k = 0; k < M; k++) {
+    if (k > 0) { const h0 = HOLES[anchors[k - 1].hole], h1 = HOLES[anchors[k].hole]; t += Math.max(1, Math.hypot(h1.x - h0.x, h1.y - h0.y) * 1.02 / SEG); }
+    if (anchors[k].s > t) anchors[k].s = Math.max(t, anchors[k].s - 0.35);
+  }
+  anchors[0].s = Math.max(anchors[0].s, KNOT_MIN);
+  for (let k = 1; k < M; k++) anchors[k].s = Math.max(anchors[k].s, anchors[k - 1].s + 1);
+  anchors[M - 1].s = Math.min(anchors[M - 1].s, N - 1.5);
+  for (let k = M - 2; k >= 0; k--) anchors[k].s = Math.min(anchors[k].s, anchors[k + 1].s - 1);
+
+  // the knot has reached the first hole and is holding
+  if (anchors[0].s <= KNOT_MIN + 0.01 && exc[M] > 40) {
+    if (!knotWarned) { toast('The knot is too big for the hole — the yarn can’t go any further'); knotWarned = true; }
+  } else if (anchors[0].s > KNOT_MIN + 3) knotWarned = false;
+}
+
+function step() {
+  // the needle travels to the finger/cursor quickly but never jumps (a jump would knot the cord into loops)
+  if (mouse.active) {
+    const dx = mouse.x - target.x, dy = mouse.y - target.y, d = Math.hypot(dx, dy), m = SEG * 2.2;
+    if (d > m) { target.x += dx / d * m; target.y += dy / d * m; } else { target.x = mouse.x; target.y = mouse.y; }
+  }
+  const damp = 0.84;
+  for (let i = 0; i < N; i++) {
+    const vx = (px[i] - ox[i]) * damp, vy = (py[i] - oy[i]) * damp;
+    ox[i] = px[i]; oy[i] = py[i]; px[i] += vx; py[i] += vy;
+  }
+  // no stiffness across a hole: the yarn turns freely where it passes through the card
+  noBend.fill(0);
+  for (const a of anchors) { const j = Math.floor(a.s); for (let k = j - 2; k <= j + 1; k++) if (k >= 0 && k < N) noBend[k] = 1; }
+  for (let it = 0; it < ITER; it++) {
+    for (let i = 0; i < N - 2; i++) if (!noBend[i]) bend(i);
+    px[N - 1] = target.x; py[N - 1] = target.y;
+    if (it & 1) for (let i = N - 2; i >= 0; i--) constrain(i);
+    else for (let i = 0; i < N - 1; i++) constrain(i);
+    for (const a of anchors) applyAnchor(a);
+  }
+  slide();
+  // table friction: slack yarn (and the heavy knot) stays put unless it is really being pulled
+  // (only where the yarn is slack — taut yarn is being pulled and slides)
+  const feeding = new Uint8Array(N);
+  for (const a of anchors) { const j = Math.floor(a.s); for (let k = Math.max(0, j - 8); k <= Math.min(N - 1, j + 2); k++) feeding[k] = 1; }
+  // when the yarn between the knot and the first hole is pulled tight, the knot is dragged up to the hole
+  if (anchors.length && pathLen(0, anchors[0].s) > anchors[0].s * SEG * 1.01) for (let k = 0; k <= Math.min(N - 1, Math.ceil(anchors[0].s)); k++) feeding[k] = 1;
+  if (!warm) for (let i = 0; i < N - 1; i++) {
+    if (feeding[i]) continue;
+    const tl = i > 0 ? Math.hypot(px[i] - px[i - 1], py[i] - py[i - 1]) : 0;
+    const tr = Math.hypot(px[i + 1] - px[i], py[i + 1] - py[i]);
+    if (tl > SEG * 1.004 || tr > SEG * 1.004) continue;
+    const thr = i === 0 ? 2.2 : i < 3 ? 1.2 : 0.6;
+    if (Math.hypot(px[i] - ox[i], py[i] - oy[i]) < thr) { px[i] = ox[i]; py[i] = oy[i]; }
+  }
+  for (let i = 0; i < N; i++) {
+    px[i] = Math.max(B.x0, Math.min(B.x1, px[i])); py[i] = Math.max(B.y0, Math.min(B.y1, py[i]));
+  }
+  if (pending >= 0) {
+    const h = HOLES[pending];
+    // a tapped hole is laced as soon as the needle gets there
+    if (Math.hypot(px[N - 1] - h.x, py[N - 1] - h.y) < h.r * 1.1) { threadHole(pending); pending = -1; }
+    else if (++pendingAge > 150) pending = -1;
+  }
+}
+
+function threadHole(hi) {
+  const sNew = N - 2.2;
+  // if the hand end is short, feed yarn back through the earlier holes (as pulling would) before giving up
+  if (anchors.length && sNew - anchors[anchors.length - 1].s < 1.5) {
+    const before = anchors.map(a => a.s);
+    for (let k = anchors.length - 1; k >= 0; k--)
+      anchors[k].s = Math.min(anchors[k].s, k === anchors.length - 1 ? sNew - 1.5 : anchors[k + 1].s - 1);
+    if (anchors[0].s < KNOT_MIN) { anchors.forEach((a, k) => a.s = before[k]); toast('Out of yarn — Undo or Reset'); return; }
+  }
+  anchors.push({ hole: hi, s: sNew });
+  pulses.push({ hole: hi, t: 0, front: anchors.length % 2 === 0 });
+}
+function undo() { if (anchors.length) anchors.pop(); }
+
+// ---- drawing helpers ----
+function buildRuns() {
+  const runs = [], M = anchors.length;
+  let ai = 0, cur = { front: true, pts: [[px[0], py[0], 0, 0]] };
+  const push = (p) => { const q = cur.pts[cur.pts.length - 1]; if (Math.hypot(p[0] - q[0], p[1] - q[1]) > 0.01) cur.pts.push(p); };
+  for (let j = 0; j < N - 1; j++) {
+    while (ai < M && anchors[ai].s <= j + 1) {
+      const p = pointAt(anchors[ai].s); push(p); runs.push(cur);
+      cur = { front: !cur.front, pts: [p] }; ai++;
+    }
+    push([px[j + 1], py[j + 1], (j + 1) * SEG, j + 1]);
+  }
+  runs.push(cur);
+  return runs;
+}
+
+function tracePath(pts) {
+  ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length - 1; i++) {
+    const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+    ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+  }
+  const l = pts[pts.length - 1]; ctx.lineTo(l[0], l[1]);
+}
+
+function drawYarn(pts, front, w, fuzz = false, cap = 'round') {
+  // flat red line, exactly like the yarn in yarn_and_hole.svg
+  if (pts.length < 2) return;
+  ctx.save(); ctx.lineCap = cap; ctx.lineJoin = 'round';
+  tracePath(pts); ctx.strokeStyle = COL.base; ctx.lineWidth = w; ctx.stroke();
+  ctx.restore();
+}
+
+function drawKnot() {
+  // four red circles (r 5.72, stroke 10 in the drawing)
+  let ux = px[0] - px[2], uy = py[0] - py[2]; const d = Math.hypot(ux, uy) || 1; ux /= d; uy /= d;  // outward from the yarn
+  const nx = uy, ny = -ux;
+  ctx.save(); ctx.strokeStyle = COL.base; ctx.lineWidth = W;
+  for (const [a, b] of KNOT_RINGS) {
+    ctx.beginPath(); ctx.arc(px[0] + (ux * a + nx * b) * W, py[0] + (uy * a + ny * b) * W, RING_R * W, 0, TAU); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawNeedle(front) {
+  // thin red line past the end of the yarn (stroke 5 in the drawing)
+  let ux = px[N - 1] - px[N - 3], uy = py[N - 1] - py[N - 3]; const d = Math.hypot(ux, uy) || 1; ux /= d; uy /= d;
+  const x0 = px[N - 1] + ux * 0.437 * W, y0 = py[N - 1] + uy * 0.437 * W;
+  drawYarn([[x0, y0], [x0 + ux * 1.441 * W, y0 + uy * 1.441 * W]], front, W * 0.5);
+}
+
+function drawCard() {
+  const cx = CW / 2, cy = CH / 2, sc = scale * dpr;
+  const sx = (cx - light.x) / light.z * GAP, sy = (cy - light.y) / light.z * GAP;
+
+  // card body + cast shadow (the shadow also lands inside the holes, on whatever is behind)
+  ctx.fillStyle = cardBg; ctx.fill(cardPath, 'evenodd');   // no drop shadow
+  if (cardTex && cardTex.complete) { // uploaded card face
+    ctx.save(); ctx.clip(cardPath, 'evenodd'); ctx.drawImage(cardTex, 0, 0, CW, CH); ctx.restore();
+  }
+
+  // surface lighting + grain
+  const rg = ctx.createRadialGradient(light.x, light.y, 0, light.x, light.y, Math.hypot(CW, CH) * 1.15);
+  rg.addColorStop(0, 'rgba(255,255,255,0.22)'); rg.addColorStop(0.5, 'rgba(255,255,255,0.05)'); rg.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = rg; ctx.fill(cardPath, 'evenodd');
+  ctx.fillStyle = noisePat; ctx.fill(cardPath, 'evenodd');
+
+  // crisp outer edges
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.beginPath(); ctx.moveTo(0, CH); ctx.lineTo(0, 0); ctx.lineTo(CW, 0); ctx.stroke();
+
+  if (layoutKey === 'pairs') drawArt();
+
+  for (let i = 0; i < HOLES.length; i++) {
+    const h = HOLES[i], R = h.r;
+    let lx = light.x - h.x, ly = light.y - h.y; const d = Math.hypot(lx, ly) || 1; lx /= d; ly /= d;
+    const bx = h.x + (cx - h.x) * PAR, by = h.y + (cy - h.y) * PAR, br = R * 0.99;
+
+    // inner wall (visible through perspective), lit from the light's direction
+    ctx.save();
+    ctx.beginPath(); ctx.arc(h.x, h.y, R, 0, TAU); ctx.clip();
+    const wg = ctx.createLinearGradient(h.x + lx * R, h.y + ly * R, h.x - lx * R, h.y - ly * R);
+    wg.addColorStop(0, '#59627c'); wg.addColorStop(0.5, '#8d96ad'); wg.addColorStop(1, '#e6e9f2');
+    ctx.beginPath(); ctx.arc(h.x, h.y, R + 2, 0, TAU); ctx.moveTo(bx + br, by); ctx.arc(bx, by, br, 0, TAU);
+    ctx.fillStyle = wg; ctx.fill('evenodd');
+    ctx.beginPath(); ctx.arc(bx, by, br, 0, TAU);
+    ctx.strokeStyle = 'rgba(15,18,30,0.35)'; ctx.lineWidth = 1.6; ctx.stroke();
+    ctx.restore();
+
+    // bevelled rim
+    const rk = ctx.createLinearGradient(h.x + lx * R, h.y + ly * R, h.x - lx * R, h.y - ly * R);
+    rk.addColorStop(0, 'rgba(38,44,70,0.55)'); rk.addColorStop(1, 'rgba(255,255,255,0.95)');
+    ctx.beginPath(); ctx.arc(h.x, h.y, R - 0.6, 0, TAU); ctx.strokeStyle = rk; ctx.lineWidth = 2.2; ctx.stroke();
+
+    if (i === hover) {
+      ctx.save(); ctx.shadowColor = 'rgba(255,255,255,0.95)'; ctx.shadowBlur = 14 * sc;
+      ctx.beginPath(); ctx.arc(h.x, h.y, R + 4, 0, TAU);
+      ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 2.5; ctx.stroke(); ctx.restore();
+    }
+
+  }
+  // printed numbers (Neue Haas Unica Thin, as in the drawing)
+  ctx.font = '200 ' + (7.8 * F) + 'px "Neue Haas Unica W1G","Neue Haas Unica","Helvetica Neue",Helvetica,Arial,sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  for (const P of PAIRS) {
+    ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.fillText(P.label, P.lx, P.ly + 1.2);
+    ctx.fillStyle = '#000'; ctx.fillText(P.label, P.lx, P.ly);
+  }
+}
+
+// the flower drawing (grey dots, stems and lines), straight from the SVG
+const ART = {
+  dots: [[936.07,498.55],[959.43,506.45],[973.12,491.61],[946.18,530.79],[975.49,519.51]], dotR: 2.62,
+  lines: [[950.33,606.26,950.33,775.75],[956.88,606.26,956.88,775.75]], lineW: 0.75, pathW: 0.39,
+  paths: ['M981.37,457.42s-1.12,17.62-4.31,25.25c-3.19,7.64-3.94,9.74-3.94,9.74', 'M951.42,494.39s1.89,19.83-1.3,27.46-3.94,9.74-3.94,9.74',
+          'M916.87,464.59s14.55,17.42,16.59,23.61c2.04,6.19,2.62,7.74,2.62,7.74', 'M956.29,485.54s10.91,11.06,16.83,18.29c4.13,5.04,2.38,13.06,2.38,13.06',
+          'M970.5,466.53s-9.5,12.87-9.25,22.43-2.87,17.48-2.87,17.48'].map(d => new Path2D(d))
+};
+function drawArt() {
+  ctx.save(); ctx.scale(F, F); ctx.translate(-SV.x, -SV.y);
+  ctx.strokeStyle = '#666'; ctx.fillStyle = '#666'; ctx.lineCap = 'butt';
+  ctx.lineWidth = ART.pathW; for (const p of ART.paths) ctx.stroke(p);
+  ctx.lineWidth = ART.lineW; for (const l of ART.lines) { ctx.beginPath(); ctx.moveTo(l[0], l[1]); ctx.lineTo(l[2], l[3]); ctx.stroke(); }
+  for (const p of ART.dots) { ctx.beginPath(); ctx.arc(p[0], p[1], ART.dotR, 0, TAU); ctx.fill(); }
+  ctx.restore();
+}
+
+function drawPulses() {
+  pulses = pulses.filter(p => (p.t += 0.035) < 1);
+  for (const p of pulses) {
+    const h = HOLES[p.hole]; if (!h) continue; const R = h.r;
+    ctx.beginPath(); ctx.arc(h.x, h.y, R + 4 + p.t * 34, 0, TAU);
+    ctx.strokeStyle = `rgba(255,255,255,${(1 - p.t) * 0.8})`; ctx.lineWidth = 3 * (1 - p.t) + 0.5; ctx.stroke();
+  }
+}
+
+function drawSun() {
+  const x = Math.max(B.x0 + 20, Math.min(B.x1 - 20, light.x)), y = Math.max(B.y0 + 20, Math.min(B.y1 - 20, light.y));
+  ctx.save();
+  const g = ctx.createRadialGradient(x, y, 0, x, y, 60);
+  g.addColorStop(0, 'rgba(255,248,220,0.95)'); g.addColorStop(0.25, 'rgba(255,240,200,0.6)'); g.addColorStop(1, 'rgba(255,240,200,0)');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, 60, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+function draw() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, vw, vh);
+
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * offX, dpr * offY);
+  let lx = light.x - CW / 2, ly = light.y - CH / 2; const ll = Math.hypot(lx, ly) || 1; LD.x = lx / ll; LD.y = ly / ll;
+
+  const runs = buildRuns(), headFront = anchors.length % 2 === 0;
+
+  // behind the card
+  for (const r of runs) if (!r.front) drawYarn(r.pts, false, W);
+  if (!headFront) drawNeedle(false);
+
+  drawCard();
+
+  if (editMode) {
+    ctx.save(); ctx.setLineDash([8, 6]); ctx.strokeStyle = 'rgba(176,65,62,0.9)'; ctx.lineWidth = 2.5;
+    for (const h of HOLES) { ctx.beginPath(); ctx.arc(h.x, h.y, h.r + 6, 0, TAU); ctx.stroke(); }
+    ctx.restore();
+  }
+  // faint impression of the yarn running behind the card
+  ctx.save(); ctx.clip(cardPath, 'evenodd');
+  ctx.globalAlpha = 0.12; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = COL.base; ctx.lineWidth = W * 0.8;
+  for (const r of runs) if (!r.front) { tracePath(r.pts); ctx.stroke(); }
+  ctx.restore();
+
+  // in front of the card
+  for (const r of runs) if (r.front) drawYarn(r.pts, true, W);
+  drawKnot();
+  if (headFront) drawNeedle(true);
+
+  drawPulses();
+  if (shift) drawSun();
+}
+
+// ---- UI ----
+const toastEl = document.getElementById('toast'); let toastTimer = 0;
+function toast(t) { toastEl.textContent = t; toastEl.classList.add('on'); clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('on'), 2600); }
+
+function setMouse(e) {
+  mouse.x = (e.clientX - offX) / scale; mouse.y = (e.clientY - offY) / scale; mouse.active = true;
+  hover = holeAt(mouse.x, mouse.y);
+  cv.style.cursor = shift || editMode ? 'crosshair' : hover >= 0 ? 'pointer' : 'default';
+}
+cv.addEventListener('pointermove', e => { setMouse(e); if (e.shiftKey) { light.x = mouse.x; light.y = mouse.y; } });
+cv.addEventListener('pointerdown', e => {
+  setMouse(e); if (e.shiftKey) { light.x = mouse.x; light.y = mouse.y; return; }
+  const h = holeAt(mouse.x, mouse.y);
+  if (editMode) { editHole(h); return; }
+  if (h >= 0) { pending = h; pendingAge = 0; }
+});
+cv.addEventListener('pointerleave', () => { hover = -1; });
+addEventListener('keydown', e => {
+  if (e.key === 'Shift') shift = true;
+  else if (e.key === 'z' || e.key === 'Z' || e.key === 'Backspace') { undo(); e.preventDefault(); }
+  else if (e.key === 'r' || e.key === 'R') initRope();
+});
+addEventListener('keyup', e => { if (e.key === 'Shift') shift = false; });
+addEventListener('blur', () => { shift = false; });
+document.getElementById('undo').onclick = undo;
+document.getElementById('reset').onclick = initRope;
+addEventListener('resize', resize);
+
+// ---- your own card: upload an image, find its round holes, punch them out ----
+const editBtn = document.getElementById('edit'), fileIn = document.getElementById('file'), origBtn = document.getElementById('original');
+origBtn.onclick = () => setLayout('pairs');
+
+function setEdit(on) {
+  editMode = on; editBtn.setAttribute('aria-pressed', on);
+  editBtn.textContent = on ? 'Done editing' : 'Edit holes';
+  if (on) toast('Click the card to add a hole · click a hole to remove it');
+  resize();
+}
+editBtn.onclick = () => setEdit(!editMode);
+document.getElementById('upload').onclick = () => fileIn.click();
+fileIn.onchange = () => { if (fileIn.files[0]) loadFile(fileIn.files[0]); fileIn.value = ''; };
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drag'); });
+addEventListener('dragleave', () => document.body.classList.remove('drag'));
+addEventListener('drop', e => {
+  e.preventDefault(); document.body.classList.remove('drag');
+  const f = [...(e.dataTransfer.files || [])].find(f => f.type.startsWith('image/')); if (f) loadFile(f);
+});
+
+function loadFile(f) {
+  const url = URL.createObjectURL(f), img = new Image();
+  img.onload = () => {
+    let res; try { res = detectCard(img); } catch (err) { res = null; }
+    URL.revokeObjectURL(url);
+    if (!res) { toast('Couldn’t read that image — try a PNG or JPG of the card'); return; }
+    installCustom(res);
+    toast(res.holes.length ? `Found ${res.holes.length} holes — use Edit holes to add or remove any`
+                           : 'No holes found — use Edit holes to place them');
+    if (!res.holes.length) setEdit(true);
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); toast('Couldn’t open that file'); };
+  img.src = url;
+}
+
+function detectCard(img) {
+  const iw = img.naturalWidth, ih = img.naturalHeight, s = Math.min(1, 900 / iw);
+  const w = Math.max(1, Math.round(iw * s)), h = Math.max(1, Math.round(ih * s));
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0, w, h);
+  const d = g.getImageData(0, 0, w, h).data;
+  // a "hole" pixel is white (or transparent)
+  const hp = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const r = d[i * 4], gg = d[i * 4 + 1], b = d[i * 4 + 2], a = d[i * 4 + 3];
+    const mn = Math.min(r, gg, b), mx = Math.max(r, gg, b);
+    hp[i] = a < 128 || (mn > 228 && mx - mn < 22) ? 1 : 0;
+  }
+  // trim the white border around the card
+  const rowF = y => { let n = 0; for (let x = 0; x < w; x++) n += hp[y * w + x]; return n / w; };
+  let y0 = 0, y1 = h - 1; while (y0 < h - 1 && rowF(y0) > 0.85) y0++; while (y1 > y0 && rowF(y1) > 0.85) y1--;
+  const colF = x => { let n = 0; for (let y = y0; y <= y1; y++) n += hp[y * w + x]; return n / (y1 - y0 + 1); };
+  let x0 = 0, x1 = w - 1; while (x0 < w - 1 && colF(x0) > 0.85) x0++; while (x1 > x0 && colF(x1) > 0.85) x1--;
+  const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+  if (cw < 40 || ch < 40) return null;
+  const k = CW / cw;
+  // round white blobs inside the card = holes
+  const seen = new Uint8Array(w * h), holes = [], stack = [];
+  for (let y = y0 + 1; y < y1; y++) for (let x = x0 + 1; x < x1; x++) {
+    const i0 = y * w + x; if (!hp[i0] || seen[i0]) continue;
+    let area = 0, sx = 0, sy = 0, bx0 = x, bx1 = x, by0 = y, by1 = y, edge = false;
+    stack.push(i0); seen[i0] = 1;
+    while (stack.length) {
+      const i = stack.pop(), px_ = i % w, py_ = (i / w) | 0;
+      area++; sx += px_; sy += py_;
+      if (px_ < bx0) bx0 = px_; if (px_ > bx1) bx1 = px_; if (py_ < by0) by0 = py_; if (py_ > by1) by1 = py_;
+      if (px_ <= x0 || px_ >= x1 || py_ <= y0 || py_ >= y1) { edge = true; continue; }
+      for (const j of [i - 1, i + 1, i - w, i + w]) if (hp[j] && !seen[j]) { seen[j] = 1; stack.push(j); }
+    }
+    const bw = bx1 - bx0 + 1, bh = by1 - by0 + 1, minD = Math.max(4, cw * 0.012);
+    if (edge || bw < minD || bh < minD || bw > cw * 0.3) continue;
+    if (bw / bh < 0.7 || bw / bh > 1.43 || area / (bw * bh) < 0.62) continue;
+    holes.push([(sx / area + 0.5 - x0) * k, (sy / area + 0.5 - y0) * k, (Math.sqrt(area / Math.PI) + 0.8) * k]);
+  }
+  // card face texture, with the printed hole circles (and their drop shadows) painted over in the card colour
+  const tw = Math.min(2000, Math.round(cw / s)), th = Math.round(tw * ch / cw);
+  const t = document.createElement('canvas'); t.width = tw; t.height = th;
+  const tg = t.getContext('2d', { willReadFrequently: true });
+  tg.drawImage(img, x0 / s, y0 / s, cw / s, ch / s, 0, 0, tw, th);
+  const tk = tw / CW;
+  let bgR = 0, bgG = 0, bgB = 0, bgN = 0;
+  for (const [hx, hy, hr] of holes) {
+    const cx = hx * tk, cy = hy * tk, r = hr * tk, R2 = Math.ceil(r * 1.6);
+    const sx0 = Math.max(0, Math.floor(cx - R2)), sy0 = Math.max(0, Math.floor(cy - R2));
+    const sw = Math.min(tw - sx0, R2 * 2), sh = Math.min(th - sy0, R2 * 2);
+    if (sw <= 0 || sh <= 0) continue;
+    const id = tg.getImageData(sx0, sy0, sw, sh).data; let rr = 0, gg = 0, bb = 0, n = 0;
+    for (let yy = 0; yy < sh; yy++) for (let xx = 0; xx < sw; xx++) {
+      const dd = Math.hypot(sx0 + xx - cx, sy0 + yy - cy);
+      if (dd > r * 1.38 && dd < r * 1.58) { const o = (yy * sw + xx) * 4; rr += id[o]; gg += id[o + 1]; bb += id[o + 2]; n++; }
+    }
+    if (!n) continue;
+    rr /= n; gg /= n; bb /= n; bgR += rr; bgG += gg; bgB += bb; bgN++;
+    tg.fillStyle = `rgb(${rr | 0},${gg | 0},${bb | 0})`;
+    tg.beginPath(); tg.arc(cx, cy, r * 1.3, 0, TAU); tg.fill();
+  }
+  let bg = '#c0c7d8';
+  if (bgN) bg = `rgb(${bgR / bgN | 0},${bgG / bgN | 0},${bgB / bgN | 0})`;
+  else { const p = tg.getImageData(Math.floor(tw / 2), Math.floor(th / 2), 1, 1).data; bg = `rgb(${p[0]},${p[1]},${p[2]})`; }
+  return { h: ch * k, holes, tex: t.toDataURL('image/jpeg', 0.9), bg };
+}
+
+function installCustom(res) {
+  const img = new Image(); img.src = res.tex;
+  LAYOUTS.custom = { h: res.h, holes: res.holes, img, bg: res.bg };
+  setLayout('custom');
+}
+
+function editHole(hi) {
+  const L = LAYOUTS.custom; if (!L) return;
+  if (hi >= 0) L.holes.splice(hi, 1);
+  else {
+    if (mouse.x < 0 || mouse.y < 0 || mouse.x > CW || mouse.y > CH) return;
+    L.holes.push([mouse.x, mouse.y, PAIRS_SVG.r * F]);   // same size as the original card's holes
+  }
+  setLayout('custom'); setEdit(true);
+}
+
+resize(); setLayout('pairs');
+// a card image chosen by the embedding page (Cargo: data-card-image="…")
+if (window.LACING_CARD_IMAGE) {
+  const im = new Image(); im.crossOrigin = 'anonymous';
+  im.onload = () => { let r = null; try { r = detectCard(im); } catch (e) {} if (r && r.holes.length) installCustom(r); };
+  im.src = window.LACING_CARD_IMAGE;
+}
+// the teapot game's own copy of WA Grotesk, so both pieces use exactly the same font even where it isn't installed
+fetch('https://raw.githubusercontent.com/tucksaporn/teapot/main/index.html').then(r => r.ok ? r.text() : '').then(t => {
+  const i = t.indexOf('WA Grotesk'); if (i < 0) return;
+  const m = t.slice(i, i + 400000).match(/url\(["']?(data:[^"')]+)["']?\)/); if (!m) return;
+  return new FontFace('WA Grotesk', 'url(' + m[1] + ')').load().then(f => { document.fonts.add(f); });
+}).catch(() => {});
+(function frame() { step(); draw(); requestAnimationFrame(frame); })();
+})();
+</script>
+</body>
+</html>
