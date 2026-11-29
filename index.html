@@ -75,7 +75,7 @@ const px = new Float32Array(NMAX), py = new Float32Array(NMAX), ox = new Float32
 let anchors = [];               // {hole, s}  s = fractional particle index where the yarn passes through
 const mouse = { x: 0, y: 0, active: false };
 const target = { x: 0, y: 0 };
-let pendingAge = 0, warm = false, hover = -1, pending = -1, shift = false, pulses = [], knotWarned = false;
+let maxed = false, pendingAge = 0, warm = false, hover = -1, pending = -1, shift = false, pulses = [], knotWarned = false;
 
 // seeded random
 let seed = 11;
@@ -118,7 +118,9 @@ function setLayout(key) {
   const order = holeOrder();
   let need = 0;
   for (let i = 1; i < order.length; i++) need += Math.hypot(order[i].x - order[i - 1].x, order[i].y - order[i - 1].y);
-  need = need * 1.02 + W * 2;
+  // the flower card is laced in its printed order, so its yarn is exact; on an uploaded card people choose their own
+  // order, which can take far longer than the shortest route, so it gets enough for a roundabout order
+  need = layoutKey === 'custom' ? need * 1.8 + Math.max(CW, CH) * 0.4 + W * 2 : need * 1.02 + W * 2;
   SEG = Math.max(W * 0.37, need / (NMAX - 1));
   N = Math.min(NMAX, Math.ceil(need / SEG) + 1);
   // the spare length is wound into a loose tangled ball between the knot and the straight run to the needle
@@ -281,24 +283,28 @@ function applyAnchor(a) {
 
 // yarn slides through holes toward whichever side is being pulled
 function slide() {
-  const M = anchors.length; if (!M) return;
+  const M = anchors.length; if (!M || maxed) return;   // fully stretched: nothing slides, so nothing creeps
   const exc = new Array(M + 1); exc[0] = 0; // tail is free: no tension
   for (let k = 1; k < M; k++) {
     const a = anchors[k - 1].s, b = anchors[k].s;
     exc[k] = Math.max(0, pathLen(a, b) - (b - a) * SEG - 3);
   }
   const sM = anchors[M - 1].s;
-  const Lh = pathLen(sM, N - 1) + Math.hypot(target.x - px[N - 1], target.y - py[N - 1]);
+  const Lh = pathLen(sM, N - 1) + (maxed ? 0 : Math.hypot(target.x - px[N - 1], target.y - py[N - 1]));
   exc[M] = Math.max(0, Lh - (N - 1 - sM) * SEG - 3);
   for (let k = 0; k < M; k++) {
-    let ds = (exc[k] - exc[k + 1]) * 0.7 / SEG;
+    const diff = exc[k] - exc[k + 1];
+    const ds = diff * 0.7 / SEG;
     anchors[k].s += Math.max(-2, Math.min(2, ds));
   }
-  // keep the lacing snug, like tugging each stitch tight: slack between the knot and the holes is drawn through to the needle
-  let t = KNOT_MIN;
+  // keep the lacing snug, like tugging each stitch tight: only clearly loose yarn is taken up, then it leaves the
+  // stitch alone (pulling tighter than the yarn can lie made the stitches shake)
   for (let k = 0; k < M; k++) {
-    if (k > 0) { const h0 = HOLES[anchors[k - 1].hole], h1 = HOLES[anchors[k].hole]; t += Math.max(1, Math.hypot(h1.x - h0.x, h1.y - h0.y) * 1.02 / SEG); }
-    if (anchors[k].s > t) anchors[k].s = Math.max(t, anchors[k].s - 0.35);
+    const h1 = HOLES[anchors[k].hole];
+    const from = k ? HOLES[anchors[k - 1].hole] : { x: px[0], y: py[0] };
+    const chord = Math.hypot(h1.x - from.x, h1.y - from.y) / SEG, rest = anchors[k].s - (k ? anchors[k - 1].s : 0);
+    const loose = rest - (chord * 1.03 + 0.2);
+    if (rest > chord * 1.06 + 0.45) anchors[k].s -= Math.min(0.3, loose);
   }
   anchors[0].s = Math.max(anchors[0].s, KNOT_MIN);
   for (let k = 1; k < M; k++) anchors[k].s = Math.max(anchors[k].s, anchors[k - 1].s + 1);
@@ -306,9 +312,7 @@ function slide() {
   for (let k = M - 2; k >= 0; k--) anchors[k].s = Math.min(anchors[k].s, anchors[k + 1].s - 1);
 
   // the knot has reached the first hole and is holding
-  if (anchors[0].s <= KNOT_MIN + 0.01 && exc[M] > 40) {
-    if (!knotWarned) { toast('The knot is too big for the hole — the yarn can’t go any further'); knotWarned = true; }
-  } else if (anchors[0].s > KNOT_MIN + 3) knotWarned = false;
+  if (anchors[0].s > KNOT_MIN + 3) knotWarned = false;
 }
 
 function step() {
@@ -316,6 +320,18 @@ function step() {
   if (mouse.active) {
     const dx = mouse.x - target.x, dy = mouse.y - target.y, d = Math.hypot(dx, dy), m = SEG * 2.2;
     if (d > m) { target.x += dx / d * m; target.y += dy / d * m; } else { target.x = mouse.x; target.y = mouse.y; }
+  }
+  // at full length (knot jammed against the first hole, no yarn left to give) the needle simply stops where the
+  // yarn ends: it is let go instead of being pinned to the finger, so nothing fights and nothing shakes
+  maxed = false;
+  if (anchors.length && anchors[0].s <= KNOT_MIN + 0.05) {
+    const last = anchors[anchors.length - 1], h = HOLES[last.hole], reach = (N - 1 - last.s) * SEG;
+    if (Math.hypot(target.x - h.x, target.y - h.y) > reach * 0.98) {
+      maxed = true;
+      if (!knotWarned && mouse.active && Math.hypot(mouse.x - h.x, mouse.y - h.y) > reach + 2 * W) {
+        toast('The knot is too big for the hole — the yarn can’t go any further'); knotWarned = true;
+      }
+    }
   }
   const damp = 0.84;
   for (let i = 0; i < N; i++) {
@@ -327,11 +343,12 @@ function step() {
   for (const a of anchors) { const j = Math.floor(a.s); for (let k = j - 2; k <= j + 1; k++) if (k >= 0 && k < N) noBend[k] = 1; }
   for (let it = 0; it < ITER; it++) {
     for (let i = 0; i < N - 2; i++) if (!noBend[i]) bend(i);
-    px[N - 1] = target.x; py[N - 1] = target.y;
+    if (!maxed) { px[N - 1] = target.x; py[N - 1] = target.y; }
     if (it & 1) for (let i = N - 2; i >= 0; i--) constrain(i);
     else for (let i = 0; i < N - 1; i++) constrain(i);
     for (const a of anchors) applyAnchor(a);
   }
+  if (maxed) { target.x = px[N - 1]; target.y = py[N - 1]; }
   slide();
   // table friction: slack yarn (and the heavy knot) stays put unless it is really being pulled
   // (only where the yarn is slack — taut yarn is being pulled and slides)
