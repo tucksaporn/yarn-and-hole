@@ -56,7 +56,7 @@ const LAYOUTS = { pairs: {} };
 let cardTex = null, cardBg = '#c2c6e2', editMode = false;
 let layoutKey = 'pairs', R = 36, HOLES = [], PAIRS = [], cardPath = new Path2D();
 let YARN = { x0: 0, y0: 0, x1: 0, y1: 0 }, TWd = CW, THd = CH;   // where the yarn starts, and the content box
-let ROW_R = 60, ROWS = 1;   // the yarn is folded in rows when it is longer than the first straight line
+let LAY = [];   // starting shape of the yarn (knot, tangled ball, straight run to the needle), in run coordinates
 
 // ---- yarn physics ----
 const NMAX = 600, ITER = 30;
@@ -111,27 +111,27 @@ function setLayout(key) {
     });
   }
   SIDE = sideFor();
-  // the yarn lies straight beside the card, the same way it does in the drawing
   // start far enough in that the four-loop knot (about 3.6 yarn widths across) stays inside the card's edge
   const a1 = YARN_SPEC.a1, gap = YARN_SPEC.gap, a0 = Math.max(YARN_SPEC.a0, 3.7 * W / (SIDE ? CH : CW));
-  if (SIDE) {
-    YARN = { x0: CW + gap * W, y0: a0 * CH, x1: CW + gap * W, y1: a1 * CH };
-    TWd = CW + (gap + 1.9) * W; THd = CH;
-  } else {
-    YARN = { x0: a0 * CW, y0: CH + gap * W, x1: a1 * CW, y1: CH + gap * W };
-    TWd = CW; THd = CH + (gap + 1.9) * W;
-  }
-  // long enough to go through every hole: a path through all the holes in order, plus slack and a hand's reach
+  const runLen = (a1 - a0) * (SIDE ? CH : CW);
   // exactly long enough: from the knot sitting at the first hole, through every hole in order, plus a little to hold
-  const order = holeOrder(), span = Math.hypot(YARN.x1 - YARN.x0, YARN.y1 - YARN.y0);
+  const order = holeOrder();
   let need = 0;
   for (let i = 1; i < order.length; i++) need += Math.hypot(order[i].x - order[i - 1].x, order[i].y - order[i - 1].y);
   need = need * 1.02 + W * 2;
   SEG = Math.max(W * 0.37, need / (NMAX - 1));
   N = Math.min(NMAX, Math.ceil(need / SEG) + 1);
-  ROW_R = W * 1.15; ROWS = Math.max(1, Math.ceil((need + Math.PI * ROW_R) / (span + Math.PI * ROW_R)));
-  if (SIDE) TWd = CW + (gap + 1.9) * W + (ROWS - 1) * 2 * ROW_R;
-  else THd = CH + (gap + 1.9) * W + (ROWS - 1) * 2 * ROW_R;
+  // the spare length is wound into a loose tangled ball between the knot and the straight run to the needle
+  const ball = makeBall(need, runLen);
+  const off = gap * W + ball.R;                      // run line sits far enough out that the ball clears the card
+  if (SIDE) {
+    YARN = { x0: CW + off, y0: a0 * CH, x1: CW + off, y1: a1 * CH };
+    TWd = CW + off + ball.R + W; THd = CH;
+  } else {
+    YARN = { x0: a0 * CW, y0: CH + off, x1: a1 * CW, y1: CH + off };
+    TWd = CW; THd = CH + off + ball.R + W;
+  }
+  LAY = ball.pts;
   BEND_MIN = SEG * 1.93;
   cardPath = new Path2D(); cardPath.rect(0, 0, CW, CH);
   for (const h of HOLES) { cardPath.moveTo(h.x + h.r, h.y); cardPath.arc(h.x, h.y, h.r, 0, TAU); }
@@ -162,16 +162,51 @@ function resize() {
   const baseW = SIDE ? CW + gapW * W : CW, baseH = SIDE ? CH : CH + gapW * W;
   // a tall card is shown the same size as a wide one, just turned
   const longW = SIDE ? Math.max(CH, baseW) : baseW;
-  scale = Math.min(vw * (portrait ? 0.82 : 0.62) / longW, vh * (portrait ? 0.6 : 0.68) / baseH);
-  offX = (vw - TWd * scale) / 2;
-  offY = Math.max(16, vh * 0.46 - THd * scale / 2);
+  if (portrait) {
+    // phones: everything (card, yarn, links) fits in the top ~80% of the screen, clear of the browser's toolbar
+    const top = 64, room = vh * 0.8 - 60 - top;      // top margin leaves space for Cargo's (Close)
+    scale = Math.min(vw * 0.82 / longW, room / THd);
+    offX = (vw - TWd * scale) / 2;
+    offY = top + Math.max(0, (room - THd * scale) / 2);
+  } else {
+    scale = Math.min(vw * 0.62 / longW, vh * 0.68 / baseH, (vh - 110) / THd);
+    offX = (vw - TWd * scale) / 2;
+    offY = Math.max(16, (vh - 70 - THd * scale) / 2);
+  }
   const bottom = offY + THd * scale;
-  const ctrlTop = Math.min(vh - 48, Math.round(bottom + (portrait ? 56 : 40)));
+  const ctrlTop = Math.min(vh - 56, Math.round(bottom + 28));   // links sit right under the card and yarn
   document.getElementById('ctrls').style.top = ctrlTop + 'px';
-  document.getElementById('toast').style.top = Math.min(vh - 24, ctrlTop + 34) + 'px';
+  document.getElementById('toast').style.top = Math.min(vh - 26, ctrlTop + 32) + 'px';
   B = { x0: -offX / scale + 10, y0: -offY / scale + 10, x1: (vw - offX) / scale - 10, y1: (vh - offY) / scale - 10 };
 }
 // lacing order: the printed order on the pairs card (01a, 01b, 02a …); nearest-next on an uploaded card
+// a messy ball of yarn, like a quick scribble: knot, a short lead, the ball, then straight out to the needle.
+// Returns points along the run (a = along, b = across) totalling `len`, and the ball's radius.
+function makeBall(len, runLen) {
+  const lead = 2 * W, Rt = 3.4 * W;
+  let rest = runLen - lead;                          // straight part after the ball (shrinks if the yarn is short)
+  const ballLen = len - lead - rest;
+  if (ballLen < 2 * Math.PI * Rt * 0.6) {            // not enough spare for a ball: just lie straight
+    return { R: W, pts: [[0, 0], [Math.max(len, W), 0]] };
+  }
+  // unit scribble from the ball's left edge, around and around, ending on its right edge
+  const turns = Math.max(2, Math.round(ballLen / (2 * Math.PI * 0.78 * Rt))), steps = turns * 72, ph = [0.7, 2.1, 4.0, 5.3];
+  const unit = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps, th = Math.PI + t * turns * 2 * Math.PI;
+    const ends = Math.min(1, Math.min(t, 1 - t) * turns * 1.6);              // settle to the edge at both ends
+    const r = 1 - ends * (0.36 - 0.22 * Math.sin(1.7 * th + ph[0]) - 0.12 * Math.sin(3.3 * th + ph[1]));
+    const cx = ends * 0.16 * Math.sin(0.9 * th + ph[2]), cy = ends * 0.13 * Math.cos(1.25 * th + ph[3]);
+    unit.push([cx + Math.cos(th) * r, cy + Math.sin(th) * r * 0.92]);
+  }
+  let ul = 0; for (let i = 1; i < unit.length; i++) ul += Math.hypot(unit[i][0] - unit[i - 1][0], unit[i][1] - unit[i - 1][1]);
+  const R = ballLen / ul;                            // size the ball so the yarn length comes out exact
+  const cx = lead + R, pts = [[0, 0]];
+  for (const [u, v] of unit) pts.push([cx + u * R, v * R]);
+  pts.push([cx + R + Math.max(0, rest - 2 * R), 0]);
+  return { R, pts };
+}
+
 function holeOrder() {
   if (layoutKey !== 'custom') return HOLES.slice();
   const left = HOLES.slice(), out = []; let x = YARN.x0, y = YARN.y0;
@@ -187,13 +222,16 @@ function holeAt(x, y) { for (let i = 0; i < HOLES.length; i++) if (Math.hypot(x 
 // ---- rope ----
 function initRope() {
   anchors = []; pending = -1; knotWarned = false;
-  // lay the yarn as in the drawing: knot at the start, a straight run, and any extra length folded back underneath
-  const pts = [], span = Math.hypot(YARN.x1 - YARN.x0, YARN.y1 - YARN.y0), r = ROW_R, per = span + Math.PI * r;
+  // lay the yarn along its starting shape (knot, tangled ball, straight run), one point every SEG
+  const pts = [];
+  let li = 0, acc = 0;
   for (let i = 0; i < N; i++) {
-    const d = i * SEG, k = Math.floor(d / per), e = d - k * per, dir = k % 2 ? -1 : 1;
-    let a, b;                                   // a = along the run, b = across (rows stack this way)
-    if (e < span) { a = dir > 0 ? e : span - e; b = k * 2 * r; }
-    else { const t = (e - span) / r; a = (dir > 0 ? span : 0) + dir * Math.sin(t) * r; b = k * 2 * r + r - Math.cos(t) * r; }
+    const d = i * SEG;
+    while (li < LAY.length - 2 && acc + Math.hypot(LAY[li + 1][0] - LAY[li][0], LAY[li + 1][1] - LAY[li][1]) < d) {
+      acc += Math.hypot(LAY[li + 1][0] - LAY[li][0], LAY[li + 1][1] - LAY[li][1]); li++;
+    }
+    const A = LAY[li], Bp = LAY[li + 1], sl = Math.hypot(Bp[0] - A[0], Bp[1] - A[1]) || 1, t = Math.min(1, (d - acc) / sl);
+    const a = A[0] + (Bp[0] - A[0]) * t, b = A[1] + (Bp[1] - A[1]) * t;
     if (SIDE) pts.push([YARN.x0 + b, YARN.y0 + a]); else pts.push([YARN.x0 + a, YARN.y0 + b]);
   }
   for (let i = 0; i < N; i++) { px[i] = ox[i] = pts[i][0]; py[i] = oy[i] = pts[i][1]; }
